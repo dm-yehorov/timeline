@@ -1,0 +1,242 @@
+import java.sql.Timestamp
+import com.onresolve.scriptrunner.runner.rest.common.CustomEndpointDelegate
+import groovy.transform.BaseScript
+import javax.ws.rs.core.MediaType
+import javax.ws.rs.core.Response
+import com.atlassian.jira.component.ComponentAccessor
+import com.atlassian.jira.web.bean.PagerFilter
+import org.apache.log4j.Logger
+import java.text.SimpleDateFormat
+import groovy.json.JsonBuilder
+
+@BaseScript CustomEndpointDelegate delegate
+
+// Функція розрахунку робочих днів (для Duration)
+int getWorkingDays(Date startDate, Date endDate) {
+    if (!startDate || !endDate) return 0
+    Calendar c1 = Calendar.getInstance()
+    c1.setTime(startDate)
+    Calendar c2 = Calendar.getInstance()
+    c2.setTime(endDate)
+    int workingDays = 0
+    while (c1.compareTo(c2) <= 0) {
+        if (c1.get(Calendar.DAY_OF_WEEK) != Calendar.SATURDAY && 
+            c1.get(Calendar.DAY_OF_WEEK) != Calendar.SUNDAY) {
+            workingDays++
+        }
+        c1.add(Calendar.DATE, 1)
+    }
+    return workingDays
+}
+
+timeline_report_VFSBNC_DEV(httpMethod: "GET") { queryParams ->
+    try {
+        def searchService = ComponentAccessor.getComponent(com.atlassian.jira.bc.issue.search.SearchService)
+        def user = ComponentAccessor.getJiraAuthenticationContext().getLoggedInUser()
+
+        if (!user) return Response.status(401).entity("Login required").build()
+
+        // === ВАШ JQL (налаштуйте під себе) ===
+        def jqlQuery = 'project = VFSBNC and type = Task and "Start date" is not EMPTY and duedate is not EMPTY and duedate >= -30d ORDER BY assignee'
+        
+        def parseResult = searchService.parseQuery(user, jqlQuery)
+        if (!parseResult.isValid()) return Response.status(400).entity("JQL Error").build()
+
+        def searchResult = searchService.search(user, parseResult.query, PagerFilter.getUnlimitedFilter())
+        def issues = searchResult.results
+
+        // Підготовка даних
+        def groupsList = []
+        def addedGroups = [] as Set
+        def itemsList = []
+        
+        def dateFormat = new SimpleDateFormat("yyyy-MM-dd")
+        def prettyFormat = new SimpleDateFormat("dd MMM")
+
+        def cf_start_date = ComponentAccessor.getCustomFieldManager().getCustomFieldObjectByName("Start date")
+
+        issues.each { issue ->
+            def assigneeName = issue.assignee ? issue.assignee.displayName : "Unassigned"
+            def assigneeId = issue.assignee ? issue.assignee.name : "unassigned"
+
+            if (!addedGroups.contains(assigneeId)) {
+                groupsList.add([id: assigneeId, content: assigneeName])
+                addedGroups.add(assigneeId)
+            }
+
+            def start = issue.getCustomFieldValue(cf_start_date)
+            def end = issue.dueDate
+            def end1 = new Date(issue.dueDate.time + 86400000) 
+
+            int duration = getWorkingDays(start, end)
+            
+            //end = new Date(issue.dueDate.time + 86400000) 
+            log.warn("E ${end}")           
+
+            def statusName = issue.status.statusCategory.getName()
+            def colorClass = "task-default" // Колір за замовчуванням (сірий)
+
+            switch (statusName) {
+                case ["To Do"]: 
+                    colorClass = "task-gray" // Сірий
+                    break
+                case ["In Progress"]: 
+                    colorClass = "task-blue" // Синій
+                    break
+                case ["Done"]: 
+                    colorClass = "task-green" // Зелений
+                    break
+            }
+
+            def tooltipHtml = """
+                <div style='padding:5px; max-width:250px;'>
+                    <strong>${issue.key}</strong><br>
+                    <strong>${issue.summary}</strong><br>
+                    Status: ${issue.status.name}<br>
+                    Start: ${prettyFormat.format(start)}<br>
+                    End: ${prettyFormat.format(end)}<br>
+                    <strong>Duration: ${duration} days (business)</strong>
+                </div>
+            """
+
+            itemsList.add([
+                id: issue.id.toString(),
+                group: assigneeId,
+                content: "${issue.key}: ${issue.summary} <b>(${duration}d)</b>",
+                start: dateFormat.format(start),
+                end: dateFormat.format(end1),
+                title: tooltipHtml,
+                type: 'range',
+                className: colorClass
+            ])
+        }
+
+        // Конвертуємо в JSON
+        def groupsJson = new JsonBuilder(groupsList).toString()
+        def itemsJson = new JsonBuilder(itemsList).toString()
+
+        def html = """
+        <!DOCTYPE HTML>
+        <html>
+        <head>
+          <title>Jira Team Timeline</title>
+          <script type="text/javascript" src="https://unpkg.com/vis-timeline@latest/standalone/umd/vis-timeline-graph2d.min.js"></script>
+          <link href="https://unpkg.com/vis-timeline@latest/styles/vis-timeline-graph2d.min.css" rel="stylesheet" type="text/css" />
+          
+          <style type="text/css">
+            body, html { font-family: -apple-system, sans-serif; height: 100%; margin: 0; padding: 10px; box-sizing: border-box;}
+            #visualization { width: 100%; height: 90vh; border: 1px solid #ccc; background: white; }
+            
+            .vis-item.vis-background.weekend { background-color: rgba(255, 0, 0, 0.08); border-left: 1px solid rgba(0,0,0,0.05); }
+            #error-msg { color: red; display: none; padding: 20px; border: 1px solid red; background: #fff0f0; }
+            .vis-time-axis .vis-text { font-size: 10px; }
+            /* === НАЛАШТУВАННЯ КОЛЬОРІВ ЗАДАЧ === */
+            
+            /* Базовий стиль задачі (щоб текст читався) */
+            .vis-item.vis-range { border-width: 1px; border-style: solid; font-size: 11px; border-radius: 2px; height: 22px; }
+
+            /* 1. СИНІЙ (В роботі) */
+            .vis-item.vis-range.task-blue { 
+                background-color: #deebff; border-color: #0052cc; color: #0052cc; 
+            }
+            
+            /* 2. ЗЕЛЕНИЙ (Готово) */
+            .vis-item.vis-range.task-green { 
+                background-color: #e3fcef; border-color: #36b37e; color: #006644; 
+            }
+            
+            /* 3. СІРИЙ (To Do) */
+            .vis-item.vis-range.task-gray { 
+                background-color: #dfe1e6; border-color: #42526e; color: #8a909c; 
+            }
+
+            /* Колір виділення (коли клікнули) - спільний для всіх */
+            .vis-item.vis-selected { box-shadow: 0 0 5px rgba(0,0,0,0.3); border-width: 2px; }
+          </style>
+        </head>
+        <body>
+          <h2 style="color: #172B4D; margin-bottom: 10px;">Team Workload</h2>
+          <div id="error-msg"></div>
+          <div id="visualization"></div>
+
+          <script type="text/javascript">
+            try {
+                var groupsData = ${groupsJson};
+                var itemsData = ${itemsJson};
+
+                var groups = new vis.DataSet(groupsData);
+                var items = new vis.DataSet(itemsData);
+
+                // === ВИПРАВЛЕНА ФУНКЦІЯ ВИХІДНИХ ===
+                function addWeekends() {
+                    if (items.length === 0) return;
+                    
+                    // Правильний спосіб отримати крайні дати в Vis.js DataSet
+                    var minItem = items.min('start');
+                    var maxItem = items.max('end');
+                    
+                    if (!minItem || !maxItem) return;
+
+                    // Парсимо дати (Vis.js зберігає їх як рядки або об'єкти Date)
+                    var current = new Date(minItem.start); 
+                    var end = new Date(maxItem.end);     
+                    
+                    // Додаємо запас +- 14 днів
+                    current.setDate(current.getDate() - 14);
+                    end.setDate(end.getDate() + 14);
+
+                    while (current <= end) {
+                        var day = current.getDay();
+                        // 6 = Sat, 0 = Sun
+                        if (day == 6 || day == 0) {
+                            items.add({
+                                id: 'weekend-' + current.getTime(),
+                                start: new Date(current),
+                                end: new Date(current.getTime() + 1000*60*60*24), // +1 день
+                                type: 'background', 
+                                className: 'weekend'
+                            });
+                        }
+                        current.setDate(current.getDate() + 1);
+                    }
+                }
+                
+                addWeekends();
+
+                var container = document.getElementById('visualization');
+                var options = {
+                  groupOrder: 'content',
+                  orientation: { axis: 'top' }, 
+                  stack: true,
+                  horizontalScroll: true,
+                  zoomKey: 'ctrlKey',
+                  margin: { item: 10, axis: 5 },
+                  tooltip: { followMouse: true, overflowMethod: 'cap' },
+                  start: new Date(),
+                  timeAxis: {
+                    scale: 'day',
+                    step: 1
+                  }
+                };
+
+                var timeline = new vis.Timeline(container, items, groups, options);
+                
+            } catch (err) {
+                var errDiv = document.getElementById('error-msg');
+                errDiv.style.display = 'block';
+                errDiv.innerHTML = "<strong>JavaScript Error:</strong> " + err.message + "<br><pre>" + err.stack + "</pre>";
+                console.error(err);
+            }
+          </script>
+        </body>
+        </html>
+        """
+
+        return Response.ok(html.toString()).type(MediaType.TEXT_HTML).build()
+
+    } catch (Exception e) {
+        def sw = new StringWriter()
+        e.printStackTrace(new PrintWriter(sw))
+        return Response.ok("<h3>Groovy Error</h3><pre>${sw.toString()}</pre>").type(MediaType.TEXT_HTML).build()
+    }
+}
